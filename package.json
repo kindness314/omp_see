@@ -1,0 +1,20 @@
+{
+	"name": "omp-dashboard",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "Floating omp HUD: live usage, models, subagents and provider catalog.",
+	"omp": {
+		"extensions": ["./src/extension.ts"]
+	},
+	"scripts": {
+		"dashboard": "bun run src/standalone.ts",
+		"hud": "electron desktop/main.cjs"
+	},
+	"dependencies": {
+		"@hicccc77/electron-liquid-glass": "0.4.0",
+		"electron": "^45.3.0",
+		"yaml": "^2.8.1"
+	},
+	"trustedDependencies": ["electron"]
+}

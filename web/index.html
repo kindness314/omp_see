@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="color-scheme" content="dark" />
+		<title>omp dashboard</title>
+		<link rel="stylesheet" href="/styles.css" />
+		<link
+			rel="icon"
+			href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233ddc97'/%3E%3Ctext x='16' y='21' font-family='monospace' font-size='11' font-weight='700' text-anchor='middle' fill='%2306110c'%3Eomp%3C/text%3E%3C/svg%3E"
+		/>
+	</head>
+	<body>
+		<header class="topbar">
+			<div class="brand">
+				<div class="mark">omp</div>
+				<div>
+					<h1>Dashboard</h1>
+					<p id="session-line">等待 omp 会话…</p>
+				</div>
+			</div>
+			<div class="top-meta">
+				<span class="pill" id="conn-pill"><i class="dot"></i><span id="conn-text">connecting</span></span>
+				<div class="model-chip" id="model-chip"><span>model</span><strong>—</strong></div>
+				<button class="btn" id="refresh-btn" title="运行 omp models refresh">刷新模型目录</button>
+			</div>
+		</header>
+
+		<nav class="tabs" role="tablist">
+			<button class="tab" role="tab" aria-selected="true" data-tab="overview">总览</button>
+			<button class="tab" role="tab" aria-selected="false" data-tab="models">模型与角色</button>
+			<button class="tab" role="tab" aria-selected="false" data-tab="agents">子智能体</button>
+			<button class="tab" role="tab" aria-selected="false" data-tab="providers">供应商</button>
+		</nav>
+
+		<main>
+			<section class="tab-panel" id="tab-overview" role="tabpanel">
+				<div class="grid-stats" id="stats-grid"></div>
+				<div class="two-col">
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h2>实时消耗</h2>
+								<div class="sub">按分钟入库 · 最近 60 分钟</div>
+							</div>
+							<div class="sub" id="series-total">—</div>
+						</div>
+						<div class="chart" id="series-chart"></div>
+						<div class="chart-foot"><span>-60m</span><span>-30m</span><span>now</span></div>
+						<div class="rate-row">
+							<div class="rate"><span>tokens / min</span><b id="rate-tokens">—</b></div>
+							<div class="rate"><span>cost / hour</span><b id="rate-cost">—</b></div>
+							<div class="rate"><span>output tok / s</span><b id="rate-speed">—</b></div>
+						</div>
+					</div>
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h2>当前会话</h2>
+								<div class="sub" id="session-sub">自仪表盘接入</div>
+							</div>
+							<span class="tag" id="session-status">starting</span>
+						</div>
+						<div class="kv" id="session-kv"></div>
+						<div class="divider"></div>
+						<div class="sub" style="display: flex; justify-content: space-between">
+							<span>context</span><span id="context-text">—</span>
+						</div>
+						<div class="progress"><i id="context-bar" style="width: 0%"></i></div>
+					</div>
+				</div>
+				<div class="two-col">
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h2>今日模型分布</h2>
+								<div class="sub" id="by-model-sub">—</div>
+							</div>
+						</div>
+						<table>
+							<thead>
+								<tr>
+									<th>模型</th>
+									<th class="num">请求</th>
+									<th class="num">tokens</th>
+									<th class="num">tok/s</th>
+									<th class="num">成本</th>
+								</tr>
+							</thead>
+							<tbody id="by-model-body"></tbody>
+						</table>
+					</div>
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h2>最近活动</h2>
+								<div class="sub">工具 · 消息 · 错误</div>
+							</div>
+						</div>
+						<ul class="feed" id="activity-feed"></ul>
+					</div>
+				</div>
+				<div id="overview-notice"></div>
+			</section>
+
+			<section class="tab-panel" id="tab-models" role="tabpanel" hidden>
+				<div class="two-col">
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h2>会话模型</h2>
+								<div class="sub">只影响当前 omp 会话，不写入配置</div>
+							</div>
+						</div>
+						<div class="form-grid">
+							<label class="field span-2"
+								>模型
+								<select class="input mono" id="current-model-select"></select>
+							</label>
+						</div>
+						<div class="sub" id="current-model-hint" style="margin-top: 8px">—</div>
+					</div>
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h2>角色映射</h2>
+								<div class="sub">写入 config.yml 的 modelRoles</div>
+							</div>
+						</div>
+						<table>
+							<thead>
+								<tr>
+									<th>role</th>
+									<th>selector</th>
+									<th></th>
+								</tr>
+							</thead>
+							<tbody id="roles-body"></tbody>
+						</table>
+						<div class="form-grid" style="margin-top: 12px">
+							<label class="field"
+								>新角色
+								<input class="input mono" id="role-name" placeholder="review" />
+							</label>
+							<label class="field span-2"
+								>selector
+								<input class="input mono" id="role-selector" placeholder="provider/model[:level]" />
+							</label>
+							<button class="btn" id="add-role-btn">添加角色</button>
+						</div>
+					</div>
+				</div>
+
+				<div class="section-title">
+					<h2>模型目录</h2>
+					<div class="toolbar">
+						<input class="input mono" id="catalog-search" placeholder="过滤 provider / model…" />
+						<select class="input" id="catalog-kind">
+							<option value="chat">chat</option>
+							<option value="all">all kinds</option>
+						</select>
+						<span class="sub" id="catalog-count">—</span>
+					</div>
+				</div>
+				<div class="card plain">
+					<div id="catalog-notice"></div>
+					<div style="max-height: 460px; overflow: auto">
+						<table>
+							<thead>
+								<tr>
+									<th>provider</th>
+									<th>model</th>
+									<th>kind</th>
+									<th class="num">context</th>
+									<th class="num">max out</th>
+									<th>flags</th>
+									<th class="num">cost in/out</th>
+									<th></th>
+								</tr>
+							</thead>
+							<tbody id="catalog-body"></tbody>
+						</table>
+					</div>
+				</div>
+
+				<div class="three-col">
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h2>模型覆盖</h2>
+								<div class="sub">写入 models.yml 的 modelOverrides</div>
+							</div>
+						</div>
+						<div class="form-grid">
+							<label class="field"
+								>provider
+								<select class="input mono" id="ov-provider"></select>
+							</label>
+							<label class="field"
+								>model id
+								<input class="input mono" id="ov-id" placeholder="gpt-5-codex" />
+							</label>
+							<label class="field"
+								>name
+								<input class="input" id="ov-name" placeholder="可选" />
+							</label>
+							<label class="field"
+								>contextWindow
+								<input class="input mono" id="ov-context" type="number" min="1" placeholder="留空不改" />
+							</label>
+							<label class="field"
+								>maxTokens
+								<input class="input mono" id="ov-max" type="number" min="1" placeholder="留空不改" />
+							</label>
+							<label class="field"
+								>api
+								<input class="input mono" id="ov-api" placeholder="留空不改" />
+							</label>
+							<label class="check"><input type="checkbox" id="ov-reasoning" /> reasoning</label>
+						</div>
+						<div class="toolbar" style="margin-top: 12px">
+							<button class="btn primary" id="ov-save">保存覆盖</button>
+							<button class="btn danger" id="ov-delete">删除覆盖</button>
+						</div>
+					</div>
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h2>新增模型条目</h2>
+								<div class="sub">写入 provider.models（或覆盖同 id 条目）</div>
+							</div>
+						</div>
+						<div class="form-grid">
+							<label class="field"
+								>provider
+								<select class="input mono" id="add-provider"></select>
+							</label>
+							<label class="field"
+								>id
+								<input class="input mono" id="add-id" placeholder="model-id" />
+							</label>
+							<label class="field"
+								>name
+								<input class="input" id="add-name" placeholder="Display Name" />
+							</label>
+							<label class="field"
+								>api
+								<input class="input mono" id="add-api" placeholder="继承 provider.api" />
+							</label>
+							<label class="field"
+								>contextWindow
+								<input class="input mono" id="add-context" type="number" min="1" />
+							</label>
+							<label class="field"
+								>maxTokens
+								<input class="input mono" id="add-max" type="number" min="1" />
+							</label>
+							<label class="check"><input type="checkbox" id="add-reasoning" /> reasoning</label>
+						</div>
+						<div class="toolbar" style="margin-top: 12px">
+							<button class="btn primary" id="add-model-btn">写入 models.yml</button>
+						</div>
+					</div>
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h2>文件</h2>
+								<div class="sub">每次写入前自动备份 .bak-时间戳</div>
+							</div>
+						</div>
+						<div class="kv">
+							<div style="grid-column: 1 / -1">
+								<span>models.yml</span><b class="code" id="path-models">—</b>
+							</div>
+							<div style="grid-column: 1 / -1">
+								<span>config.yml</span><b class="code" id="path-config">—</b>
+							</div>
+						</div>
+						<div class="divider"></div>
+						<p class="sub" style="margin: 0">
+							模型覆盖与新增条目在保存后立即重读目录；会话内模型是否可选取决于 omp 的注册表刷新时机。
+						</p>
+					</div>
+				</div>
+			</section>
+
+			<section class="tab-panel" id="tab-agents" role="tabpanel" hidden>
+				<div class="two-col">
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h2>运行中的子智能体</h2>
+								<div class="sub" id="agents-live-sub">本进程 · 子会话事件</div>
+							</div>
+							<span class="tag" id="agents-live-count">0</span>
+						</div>
+						<table>
+							<thead>
+								<tr>
+									<th>agent</th>
+									<th>status</th>
+									<th>model</th>
+									<th>tool</th>
+									<th class="num">req</th>
+									<th class="num">tokens</th>
+									<th class="num">cost</th>
+									<th class="num">age</th>
+								</tr>
+							</thead>
+							<tbody id="live-agents-body"></tbody>
+						</table>
+					</div>
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h2>task 设置</h2>
+								<div class="sub">写入 config.yml；对后续 spawn 生效</div>
+							</div>
+							<span class="tag" id="task-cfg-source">—</span>
+						</div>
+						<div id="task-cfg-notice"></div>
+						<div class="form-grid">
+							<label class="field">maxConcurrency<input class="input mono" id="cfg-concurrency" type="number" min="1" /></label>
+							<label class="field">workerThreads<input class="input mono" id="cfg-workers" type="number" min="1" /></label>
+							<label class="field">maxRecursionDepth<input class="input mono" id="cfg-depth" type="number" min="-1" /></label>
+							<label class="field">softRequestBudget<input class="input mono" id="cfg-budget" type="number" min="0" /></label>
+							<label class="field">maxRuntimeMs<input class="input mono" id="cfg-runtime" type="number" min="0" /></label>
+							<label class="field">perCallModel
+								<select class="input" id="cfg-percall">
+									<option value="off">off</option>
+									<option value="eval">eval</option>
+									<option value="on">on</option>
+								</select>
+							</label>
+							<label class="field">maxEffort
+								<select class="input" id="cfg-maxeffort">
+									<option value="max">max</option>
+									<option value="xhigh">xhigh</option>
+									<option value="high">high</option>
+									<option value="medium">medium</option>
+									<option value="low">low</option>
+									<option value="minimal">minimal</option>
+									<option value="inherit">inherit</option>
+								</select>
+							</label>
+						</div>
+						<div class="toolbar" style="margin: 10px 0 2px">
+							<label class="check"><input type="checkbox" id="cfg-structured" /> structured</label>
+							<label class="check"><input type="checkbox" id="cfg-prewalk" /> prewalk</label>
+							<label class="check"><input type="checkbox" id="cfg-effort" /> enableEffort</label>
+							<label class="check"><input type="checkbox" id="cfg-badge" /> resolved model badge</label>
+							<label class="check"><input type="checkbox" id="cfg-batch" /> batch</label>
+						</div>
+						<div class="toolbar" style="margin-top: 12px">
+							<button class="btn primary" id="save-task-cfg">保存 task 设置</button>
+						</div>
+					</div>
+				</div>
+
+				<div class="section-title">
+					<h2>Agent 定义</h2>
+					<span class="hint">user: ~/.omp/agent/agents · project: .omp/agents · bundled 内置</span>
+				</div>
+				<div class="card plain">
+					<div style="max-height: 520px; overflow: auto">
+						<table>
+							<thead>
+								<tr>
+									<th>name</th>
+									<th>source</th>
+									<th>description</th>
+									<th>model 覆盖</th>
+									<th>disabled</th>
+									<th></th>
+								</tr>
+							</thead>
+							<tbody id="agent-defs-body"></tbody>
+						</table>
+					</div>
+				</div>
+			</section>
+
+			<section class="tab-panel" id="tab-providers" role="tabpanel" hidden>
+				<div class="section-title">
+					<h2>供应商</h2>
+					<div class="toolbar">
+						<span class="hint" id="providers-hint">—</span>
+						<button class="btn" id="refresh-models-btn2">刷新模型目录</button>
+					</div>
+				</div>
+				<div class="card plain">
+					<div id="providers-notice"></div>
+					<div style="max-height: 480px; overflow: auto">
+						<table>
+							<thead>
+								<tr>
+									<th>id</th>
+									<th>baseUrl</th>
+									<th>api</th>
+									<th>discovery</th>
+									<th>key</th>
+									<th class="num">catalog</th>
+									<th class="num">custom</th>
+									<th class="num">overrides</th>
+								</tr>
+							</thead>
+							<tbody id="providers-body"></tbody>
+						</table>
+					</div>
+				</div>
+
+				<div class="section-title"><h2>新增 / 更新供应商</h2></div>
+				<div class="card">
+					<div class="form-grid">
+						<label class="field">id<input class="input mono" id="pv-id" placeholder="my-gateway" /></label>
+						<label class="field span-2">baseUrl<input class="input mono" id="pv-base" placeholder="https://api.example.com/v1" /></label>
+						<label class="field">api<input class="input mono" id="pv-api" placeholder="openai-completions" /></label>
+						<label class="field">apiKey / env 名<input class="input mono" id="pv-key" placeholder="留空不修改" /></label>
+						<label class="field">auth<input class="input mono" id="pv-auth" placeholder="apiKey / none / oauth" /></label>
+						<label class="field">discovery<input class="input mono" id="pv-discovery" placeholder="openai-models-list / proxy / …" /></label>
+					</div>
+					<div class="toolbar" style="margin-top: 12px">
+						<button class="btn primary" id="save-provider">写入 models.yml</button>
+						<span class="hint">apiKey 留空表示保留原值；直写密钥会以明文保存在 models.yml。</span>
+					</div>
+				</div>
+			</section>
+		</main>
+
+		<footer>
+			omp dashboard · loopback only · <span id="foot-version">—</span>
+		</footer>
+
+		<div class="toasts" id="toasts"></div>
+		<script src="/app.js" type="module"></script>
+	</body>
+</html>

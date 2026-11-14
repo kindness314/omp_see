@@ -1,0 +1,11 @@
+node_modules/
+*.bak-*
+.tmp/
+.mesh/
+.env
+.env.*
+*.log
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
