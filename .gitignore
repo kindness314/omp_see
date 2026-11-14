@@ -9,3 +9,7 @@ node_modules/
 *.db-*
 *.sqlite
 *.sqlite-*
+.omp/
+*.jsonl
+models.yml
+config.yml
