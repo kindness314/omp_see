@@ -18,7 +18,7 @@ test("statistics recover when the database is created after startup", async () =
 			const db = new Database(file);
 			db.run("CREATE TABLE messages (session_file TEXT, timestamp INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, total_tokens INTEGER, cost_total REAL, cost_unpriced INTEGER, error_message TEXT, duration INTEGER, agent_type TEXT, provider TEXT, model TEXT)");
 			db.run("CREATE TABLE tool_calls (timestamp INTEGER, is_error INTEGER, tool_name TEXT, agent_type TEXT)");
-			db.run("INSERT INTO messages VALUES ('s', ?, 5, 0, 0, 0, 5, 1, 0, NULL, 0, 'main', 'test', 'model')", [Date.now()]);
+			db.run("INSERT INTO messages VALUES ('s', ?, 5, 0, 0, 0, 5, 1, 0, NULL, 0, 'main', 'test', 'model')", [now + 1300]);
 			db.close();
 			now += 1300;
 			const result = statsSnapshot(paths);

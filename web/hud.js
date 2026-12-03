@@ -12,6 +12,8 @@ const state = {
 	selectedSession: null,
 	simple: false,
 	simpleSummary: null,
+	sessionFilter: null,
+	usageUpdateFailed: false,
 };
 
 const compact = value => {
@@ -102,8 +104,9 @@ async function api(path, body) {
 	return payload;
 }
 
-function busy(button, task) {
+function busy(button, task, canSubmit = () => true) {
 	const original = button.textContent;
+	button.dataset.saving = "true";
 	button.disabled = true;
 	button.textContent = "";
 	button.append(el("span", { class: "spin" }));
@@ -111,7 +114,8 @@ function busy(button, task) {
 		.then(task)
 		.catch(error => toast(error.message || String(error), "error"))
 		.finally(() => {
-			button.disabled = false;
+			delete button.dataset.saving;
+			button.disabled = !canSubmit();
 			button.textContent = original;
 		});
 }
@@ -162,12 +166,26 @@ function setSse(status) {
 	const pill = $("hud-conn");
 	pill.classList.toggle("live", live);
 	pill.classList.toggle("down", status === "down");
-	setText("conn-label", live ? "实时" : status === "down" ? "断开" : "重连中");
+	setText("conn-label", live ? "已连接" : status === "down" ? "已断开" : status === "connecting" ? "连接中" : "重连中");
+	pill.title = "浮窗与本地服务的连接状态";
 	if (state.expanded) renderLinkPanel();
 }
 
 let lastModelKey = "";
 
+
+function usageStatus(live) {
+	if (!live) return state.usageUpdateFailed ? "用量采集失败，正在恢复" : "正在汇总用量";
+	if (live.aggregateAt && Date.now() - live.aggregateAt > 12_000) return "用量更新延迟";
+	if (state.usageUpdateFailed || live.aggregateError) return "用量更新失败";
+	if (live.statsSync?.error) return "用量同步失败";
+	return live.statsSync && !live.statsSync.lastSuccess ? "统计同步中" : "";
+}
+
+function renderUsageStatus() {
+	const live = state.live;
+	setText("m-tokens-sub", usageStatus(live) || `${live.today.sessions} 会话 · ${live.today.requests} 请求`);
+}
 
 function renderCompact() {
 	const live = state.live;
@@ -191,9 +209,7 @@ function renderCompact() {
 			: `${titleOf(liveRow ? liveRow.title : session.name || session.id || "session")} · ${live.mode}`,
 	);
 	setText("m-tokens", compact(today.total));
-	const sync = live.statsSync;
-	const syncNote = sync?.error ? "同步失败" : sync && !sync.lastSuccess ? "统计同步中" : "";
-	setText("m-tokens-sub", syncNote || `${today.sessions ?? 0} 会话 · ${today.requests ?? 0} 请求`);
+	renderUsageStatus();
 	const unpriced = today.unpriced ?? 0;
 	setText("m-cost", costText(today.cost, unpriced));
 	setText("m-cost-sub", unpriced > 0 ? `未知 ${compact(unpriced)}` : "价格估算");
@@ -275,10 +291,11 @@ function renderSimple() {
 	for (const key of ["open", "completed", "pending", "running", "problem"]) {
 		setText(`simple-${key}`, summary?.[key] == null ? "—" : integer(summary[key]));
 	}
-	setText("simple-total", compact(state.live?.today?.total));
-	const sync = state.live?.statsSync;
-	setText("simple-note", sync?.error ? "统计同步失败" : sync && !sync.lastSuccess ? "统计同步中" : summary?.reason || (summary?.unknown ? `${integer(summary.unknown)} 个状态未知` : ""));
-	$("simple-note").title = "状态根据打开会话的最近记录推测，进行中不代表实时进程状态；今日 tokens 包含全部会话。";
+	for (const key of ["problem", "pending"]) $("filter-" + key).disabled = !(summary?.[key] > 0);
+	const total = state.live?.today?.total;
+	setText("simple-total", total == null ? "—" : `${compact(total)} tokens`);
+	const turnNote = summary?.unknown ? `${integer(summary.unknown)} 个会话的轮次状态未知` : "";
+	setText("simple-note", [summary?.reason, turnNote, usageStatus(state.live)].filter(Boolean).join(" · "));
 }
 
 let simpleSummaryRequest = null;
@@ -290,9 +307,10 @@ async function loadSimpleSummary() {
 			if (!response.ok) throw new Error("状态读取失败");
 			state.simpleSummary = await response.json();
 		} catch {
-			state.simpleSummary = { reason: "会话状态不可用" };
+			state.simpleSummary = { reason: "会话状态更新失败" };
 		}
 		renderSimple();
+		refreshStatusList();
 		scheduleResize();
 	})().finally(() => { simpleSummaryRequest = null; });
 	return simpleSummaryRequest;
@@ -305,6 +323,7 @@ function setSimpleMode(simple) {
 	$("hud-simple").setAttribute("aria-pressed", String(simple));
 	$("hud-simple").title = simple ? "切换标准模式" : "切换简洁模式";
 	$("hud-simple").setAttribute("aria-label", $("hud-simple").title);
+	if (simple) state.sessionFilter = null;
 	if (simple && state.expanded) setExpanded(false);
 	void loadSimpleSummary();
 	renderSimple();
@@ -334,24 +353,45 @@ function renderDetails() {
 	renderLinkPanel();
 }
 
+let displayedFiles = null;
+function filteredFiles() {
+	const filter = state.sessionFilter;
+	return filter && state.simpleSummary?.[filter] != null ? state.simpleSummary[filter + "Files"] : null;
+}
+
+function refreshStatusList() {
+	if (!state.sessionFilter || !state.expanded || state.tab !== "sessions") return;
+	const files = filteredFiles();
+	if (files === displayedFiles) return;
+	if (!files || !displayedFiles || files.length !== displayedFiles.length || files.some((file, i) => file !== displayedFiles[i])) renderSessionsPanel();
+}
+
 function renderSessionsPanel() {
 	const full = state.full;
-	if (!full || !full.sessions) return;
-	const sessions = full.sessions;
-	const rows = sessions.rows || [];
+	if (!full?.sessions && !state.sessionFilter) return;
+	const sessions = full?.sessions || {};
+	let rows = sessions.rows || [];
+	const filter = state.sessionFilter;
+	displayedFiles = filteredFiles();
+	if (filter) {
+		const keys = state.simpleSummary?.[filter + "Keys"];
+		const indexed = new Map(rows.map(row => [row.key ?? row.file, row]));
+		rows = (displayedFiles || []).map((file, index) => indexed.get(keys?.[index] ?? file) || { file, title: file.split(/[\\/]/).pop(), unindexed: true });
+	}
 	if (!state.selectedSession || !rows.some(row => row.file === state.selectedSession)) {
 		state.selectedSession =
-			sessions.currentFile || rows.find(row => row.live)?.file || rows[0]?.file || null;
+			(!filter && sessions.currentFile) || rows.find(row => row.live)?.file || rows[0]?.file || null;
 	}
 
 	setText(
 		"session-list-head",
-		`近期会话 ${rows.length}${rows.length > 2 ? " · 滚动查看更多" : ""}`,
+		filter ? `${filter === "problem" ? "异常" : "待处理"}会话 · ${displayedFiles ? rows.length : "—"}` : `近期会话 ${rows.length}${rows.length > 2 ? " · 滚动查看更多" : ""}`,
 	);
 	const list = $("session-list");
 	clear(list);
 	if (!rows.length) {
-		list.append(el("div", { class: "hud-hint", style: "padding:10px" }, "stats.db 中还没有会话记录"));
+		const message = filter ? (displayedFiles ? "当前没有符合此状态的会话" : "会话状态暂不可用") : "stats.db 中还没有会话记录";
+		list.append(el("div", { class: "hud-hint", style: "padding:10px" }, message));
 	}
 	for (const row of rows) {
 		const selected = row.file === state.selectedSession;
@@ -378,9 +418,9 @@ function renderSessionsPanel() {
 						el("span", { class: "session-name", title: titleOf(row.title || row.folder) }, titleOf(row.title || row.folder)),
 						row.active ? el("span", { class: "live-badge", title: "最近 5 分钟有更新" }, "近期更新") : null,
 					),
-					el("i", {}, `累计 ${compact(row.total)} tokens · ${integer(row.requests)} 次请求`),
+					el("i", {}, row.unindexed ? row.file : `累计 ${compact(row.total)} tokens · ${integer(row.requests)} 次请求`),
 				),
-				el(
+				row.unindexed ? null : el(
 					"span",
 					{ class: "st-num" },
 					el("div", {}, costText(row.cost, row.unpriced)),
@@ -415,6 +455,10 @@ function renderSessionsPanel() {
 			),
 		),
 	);
+	if (row.unindexed) {
+		detail.append(el("div", { class: "hud-hint" }, "该会话暂无近期用量明细"));
+		return;
+	}
 	const metrics = (heading, entries) =>
 		el("section", { class: "metrics-group" },
 			el("h4", {}, heading),
@@ -502,30 +546,46 @@ function renderAgentsList() {
 	}
 }
 
+const taskFields = {
+	"hud-conc": "task.maxConcurrency",
+	"hud-depth": "task.maxRecursionDepth",
+	"hud-structured": "task.structured",
+	"hud-prewalk": "task.prewalk",
+};
+const taskDrafts = new Map();
+const roleDrafts = new Map();
+for (const id of Object.keys(taskFields)) {
+	$(id).addEventListener("input", event => {
+		const input = event.currentTarget;
+		taskDrafts.set(id, { value: input.type === "checkbox" ? input.checked : input.valueAsNumber });
+	});
+}
+
 function renderAgentsPanel() {
 	renderAgentsList();
 	const values = state.full.settings.values || {};
-	const concurrency = $("hud-conc");
-	const depth = $("hud-depth");
-	if (document.activeElement !== concurrency) concurrency.value = values["task.maxConcurrency"] ?? 32;
-	if (document.activeElement !== depth) depth.value = values["task.maxRecursionDepth"] ?? 2;
-	const structured = $("hud-structured");
-	const prewalk = $("hud-prewalk");
-	if (document.activeElement !== structured) structured.checked = Boolean(values["task.structured"]);
-	if (document.activeElement !== prewalk) prewalk.checked = Boolean(values["task.prewalk"]);
+	for (const [id, key] of Object.entries(taskFields)) {
+		const input = $(id);
+		if (taskDrafts.has(id)) continue;
+		if (input.type === "checkbox") input.checked = Boolean(values[key]);
+		else input.value = values[key] ?? "";
+	}
 }
 
 function renderModelsPanel() {
 	const roles = (state.full.models && state.full.models.roles) || {};
+	const roleNames = new Set([...Object.keys(roles), ...roleDrafts.keys()]);
 	const container = $("hud-roles");
 	clear(container);
-	const entries = Object.entries(roles);
+	const entries = [...roleNames].sort((a, b) => a.localeCompare(b));
 	if (!entries.length) {
 		container.append(el("div", { class: "hud-hint" }, "未配置 modelRoles"));
 		return;
 	}
-	for (const [role, selector] of entries.sort((a, b) => a[0].localeCompare(b[0]))) {
-		const input = el("input", { value: typeof selector === "string" ? selector : "" });
+	for (const role of entries) {
+		const selector = roles[role];
+		const input = el("input", { value: roleDrafts.get(role)?.value ?? (typeof selector === "string" ? selector : "") });
+		input.addEventListener("input", () => roleDrafts.set(role, { value: input.value }));
 		container.append(
 			el(
 				"div",
@@ -537,18 +597,32 @@ function renderModelsPanel() {
 					{
 						class: "hud-icon",
 						title: "保存角色",
-						onclick: event =>
+						onclick: event => {
+							const draft = roleDrafts.get(role);
+							if (!draft) return;
 							busy(event.currentTarget, async () => {
-								await api("/api/role", { role, selector: input.value.trim() || null });
+								await api("/api/role", { role, selector: draft.value.trim() || null });
+								if (roleDrafts.get(role) === draft) roleDrafts.delete(role);
 								toast("已保存 " + role);
 								await loadFull();
-							}),
+								if (state.expanded && state.tab === "models") renderModelsPanel();
+							});
+						},
 					},
 					"✓",
 				),
 			),
 		);
 	}
+}
+
+function configuredProvider(id) {
+	return Boolean(id && state.full?.providers?.some(provider => provider.configured && provider.id === id));
+}
+
+function syncOverrideAction() {
+	const button = $("hud-ov-save");
+	button.disabled = !configuredProvider($("hud-ov-provider").value) || button.dataset.saving === "true";
 }
 
 function renderProvidersPanel() {
@@ -569,11 +643,15 @@ function renderProvidersPanel() {
 	}
 	const select = $("hud-ov-provider");
 	const previous = select.value;
-	clear(select);
-	for (const provider of providers.filter(item => item.configured)) {
-		select.append(el("option", { value: provider.id, selected: provider.id === previous }, provider.id));
+	const options = providers.filter(item => item.configured).map(item => el("option", { value: item.id }, item.id));
+	if (previous && !configuredProvider(previous)) {
+		options.unshift(el("option", { value: previous, disabled: true }, `${previous}（已不可用）`));
+	} else if (!options.length) {
+		options.push(el("option", { value: "" }, "（无已配置供应商）"));
 	}
-	if (!select.options.length) select.append(el("option", { value: "" }, "（无已配置供应商）"));
+	select.replaceChildren(...options);
+	if (previous) select.value = previous;
+	syncOverrideAction();
 }
 
 function renderLinkPanel() {
@@ -582,7 +660,7 @@ function renderLinkPanel() {
 	const session = live.session || {};
 	const paths = full.paths || {};
 	const base = location.origin + "/";
-	const rows = (state.full.sessions && state.full.sessions.rows) || [];
+	const rows = full.sessions?.rows || [];
 	const currentFile = (live.sessionsSummary && live.sessionsSummary.currentFile) || session.file;
 	const liveRow = rows.find(row => row.live) || rows.find(row => row.file === currentFile);
 	setText("link-url", base);
@@ -613,6 +691,7 @@ async function loadFull() {
 			const response = await fetch("/api/state", { cache: "no-store" });
 			if (!response.ok) throw new Error("state " + response.status);
 			const full = await response.json();
+			if (state.full && full.live.now < state.full.live.now && full.live.pid === state.full.live.pid) return;
 			state.full = full;
 			if (!state.live || (full.live?.now ?? 0) >= (state.live.now ?? 0)) state.live = full.live;
 			renderCompact();
@@ -624,9 +703,17 @@ async function loadFull() {
 				renderSessionsPanel();
 				list.scrollTop = listTop;
 				detail.scrollTop = detailTop;
+			} else if (state.expanded && state.tab === "agents") {
+				renderAgentsPanel();
+			} else if (state.expanded && state.tab === "models" && !$("hud-roles").contains(document.activeElement)) {
+				renderModelsPanel();
+			} else if (state.expanded && state.tab === "providers") {
+				renderProvidersPanel();
+				scheduleResize();
 			}
 		} catch (error) {
 			console.error("Dashboard state refresh failed:", error);
+			if (!state.live) renderSimple();
 		}
 	})().finally(() => { fullLoad = null; });
 	return fullLoad;
@@ -634,44 +721,88 @@ async function loadFull() {
 
 let lastLiveAt = 0;
 let eventStream = null;
+let visible = false;
+let visibleTimers = [];
+let lastFullPoll = 0;
+let reconnectTimer = null;
+
 
 function connect() {
+	if (!visible) return;
 	const events = new EventSource("/api/events");
 	eventStream = events;
 	events.onopen = () => {
-		setSse("connecting");
+		if (eventStream !== events) return;
+		lastLiveAt = Date.now();
+		setSse("live");
 		void loadFull();
 	};
-	events.onerror = () => setSse("reconnecting");
+	events.onerror = () => {
+		if (eventStream !== events) return;
+		setSse(events.readyState === EventSource.CLOSED ? "down" : "reconnecting");
+		if (events.readyState === EventSource.CLOSED) reconnectTimer = setTimeout(connect, 2000);
+	};
 	events.onmessage = event => {
+		if (eventStream !== events) return;
 		try {
 			const message = JSON.parse(event.data);
 			if (message.type === "live") {
+				if (state.live && message.data.now < state.live.now) return;
 				state.live = message.data;
+				state.usageUpdateFailed = false;
 				renderCompact();
 				lastLiveAt = Date.now();
 				setSse("live");
-				$("hud-conn").title = `数据更新：${new Date(message.data.now).toLocaleTimeString()}`;
 			} else if (message.type === "invalidate") {
 				void loadFull();
+			} else if (message.type === "collection-pending") {
+				state.usageUpdateFailed = message.failed === true;
+				renderSimple();
+				renderUsageStatus();
 			} else if (message.type === "error") {
-				setSse("down");
-				$("hud-conn").title = message.message || "数据更新失败";
+				lastLiveAt = Date.now();
+				state.usageUpdateFailed = true;
+				renderSimple();
 			}
 		} catch (error) {
 			console.error("Dashboard event failed:", error);
-			setSse("down");
+			state.usageUpdateFailed = true;
+			renderSimple();
 		}
 	};
 }
 
-setInterval(() => {
-	if (state.sse === "live" && lastLiveAt && Date.now() - lastLiveAt > 15_000) {
-		setSse("reconnecting");
+function updateVisibility(next) {
+	if (next === visible) return;
+	visible = next;
+	if (!next) {
 		eventStream?.close();
-		connect();
+		eventStream = null;
+		clearTimeout(reconnectTimer);
+		visibleTimers.forEach(clearInterval);
+		visibleTimers = [];
+		return;
 	}
-}, 5_000);
+	setSse("connecting");
+	connect();
+	void loadFull();
+	void loadSimpleSummary();
+	lastFullPoll = Date.now();
+	visibleTimers = [setInterval(() => {
+		const interval = state.full && state.full.settings.source !== "defaults" ? 10_000 : 2500;
+		if (Date.now() - lastFullPoll < interval) return;
+		lastFullPoll = Date.now();
+		void loadFull();
+	}, 2500), setInterval(loadSimpleSummary, 2000), setInterval(() => {
+		renderSimple();
+		renderUsageStatus();
+		if (state.sse === "live" && lastLiveAt && Date.now() - lastLiveAt > 15_000 && state.live) {
+			setSse("reconnecting");
+			eventStream?.close();
+			connect();
+		}
+	}, 5000)];
+}
 
 // ───────────────────────── window chrome ─────────────────────────
 
@@ -705,7 +836,18 @@ $("hud-full").addEventListener("click", openFull);
 $("hud-simple").addEventListener("click", () => setSimpleMode(!state.simple));
 $("hud-dock").addEventListener("click", () => bridge?.dock());
 $("link-open").addEventListener("click", openFull);
+for (const filter of ["problem", "pending"]) {
+	$("filter-" + filter).addEventListener("click", () => {
+		state.sessionFilter = filter;
+		if (state.simple) setSimpleMode(false);
+		setExpanded(true);
+		switchTab("sessions");
+		renderSessionsPanel();
+		$("session-list-head").scrollIntoView({ block: "nearest" });
+	});
+}
 $("open-sessions").addEventListener("click", () => {
+	state.sessionFilter = null;
 	setExpanded(true);
 	switchTab("sessions");
 });
@@ -749,33 +891,41 @@ $("hud-refresh").addEventListener("click", event => refreshCatalog(event.current
 $("hud-refresh2").addEventListener("click", event => refreshCatalog(event.currentTarget));
 
 $("hud-save-task").addEventListener("click", event => {
-	const concurrency = Number($("hud-conc").value);
-	const depth = Number($("hud-depth").value);
+	const submitted = [...taskDrafts];
+	if (!submitted.length) return;
+	const values = {};
+	for (const [id, draft] of submitted) {
+		if (typeof draft.value === "number" && !Number.isInteger(draft.value)) return toast("请输入有效整数", "warn");
+		values[taskFields[id]] = draft.value;
+	}
 	busy(event.currentTarget, async () => {
-		await api("/api/setting", { key: "task.maxConcurrency", value: concurrency });
-		await api("/api/setting", { key: "task.maxRecursionDepth", value: depth });
-		await api("/api/setting", { key: "task.structured", value: $("hud-structured").checked });
-		await api("/api/setting", { key: "task.prewalk", value: $("hud-prewalk").checked });
+		await api("/api/settings", { values });
+		for (const [id, draft] of submitted) if (taskDrafts.get(id) === draft) taskDrafts.delete(id);
 		toast("task 设置已保存");
 		await loadFull();
+		if (state.expanded && state.tab === "agents") renderAgentsPanel();
 	});
 });
 
+$("hud-ov-provider").addEventListener("change", syncOverrideAction);
+
 $("hud-ov-save").addEventListener("click", event => {
-	const provider = $("hud-ov-provider").value;
+	const select = $("hud-ov-provider");
+	const provider = select.value;
 	const id = $("hud-ov-id").value.trim();
+	if (!configuredProvider(provider)) return toast("请选择已配置的供应商", "warn");
+	if (!id) return toast("model id 必填", "warn");
 	const patch = {};
 	const context = $("hud-ov-context").value.trim();
 	const max = $("hud-ov-max").value.trim();
 	if (context) patch.contextWindow = Number(context);
 	if (max) patch.maxTokens = Number(max);
-	if (!provider || !id) return toast("provider 与 model id 必填", "warn");
 	if (!Object.keys(patch).length) return toast("至少填写一个字段", "warn");
 	busy(event.currentTarget, async () => {
 		const result = await api("/api/models/override", { provider, id, patch });
-		toast(result.message);
+		toast(result.warning ? `${result.message} · ${result.warning}` : result.message, result.warning ? "warn" : "ok");
 		await loadFull();
-	});
+	}, () => configuredProvider(select.value));
 });
 
 document.addEventListener("keydown", event => {
@@ -784,29 +934,27 @@ document.addEventListener("keydown", event => {
 
 (async () => {
 	setSimpleMode(true);
+	let visibilityReceived = false;
+	if (bridge?.onVisibility) {
+		bridge.onVisibility(next => {
+			visibilityReceived = true;
+			updateVisibility(next);
+		});
+	} else {
+		document.addEventListener("visibilitychange", () => updateVisibility(!document.hidden));
+	}
 	if (bridge) {
 		try {
 			const info = await bridge.state();
+			if (!visibilityReceived) updateVisibility(info.visible ?? !document.hidden);
 			state.pinned = Boolean(info.pinned);
 			$("hud-pin").classList.toggle("active", state.pinned);
 			$("hud-pin").title = state.pinned ? "取消置顶" : "置顶";
 			$("hud-pin").setAttribute("aria-label", $("hud-pin").title);
 			$("hud-pin").setAttribute("aria-pressed", String(state.pinned));
 		} catch {
-			/* bridge unavailable in a normal browser tab */
+			if (!visibilityReceived) updateVisibility(!document.hidden);
 		}
 	}
-	connect();
-	let bootAttempts = 0;
-	async function bootPoll() {
-		await loadFull();
-		bootAttempts += 1;
-		const cold = !state.full || state.full.models.available.length === 0 || state.full.settings.source === "defaults";
-		if (cold && bootAttempts < 10) setTimeout(bootPoll, 2_500);
-		else setSse(state.sse === "connecting" ? "reconnecting" : state.sse);
-	}
-	bootPoll();
-	void loadSimpleSummary();
-	setInterval(loadFull, 10_000);
-	setInterval(loadSimpleSummary, 5_000);
+	if (!bridge) updateVisibility(!document.hidden);
 })();

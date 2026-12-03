@@ -10,6 +10,7 @@ import {
 	modelsConfigSnapshot,
 	refreshCatalog,
 	resolvePaths,
+	sessionKey,
 	sessionsSnapshot,
 	settingsSnapshot,
 	statsSnapshot,
@@ -23,12 +24,16 @@ import { sessionTasks } from "./session-tasks";
 import { openSessionsSummary } from "./open-sessions";
 import { statsSyncSnapshot } from "./stats-sync";
 import { hub, type LiveAgent, type ModelLite } from "./hub";
+import type { CollectionStatus } from "./transcript-supervisor";
+import type { TranscriptWorkerSnapshot } from "./transcript-worker";
 import { SessionRefreshBroker } from "./session-refresh-broker";
 import {
 	applyAgentDisabled,
 	applyAgentModel,
+	applyAgentSettings,
 	applyRole,
 	applySetting,
+	applyTaskSettings,
 	refreshModelCatalog,
 } from "./actions";
 import {
@@ -52,6 +57,8 @@ export interface DashboardAdapter {
 	setModel(selector: string): Promise<{ ok: boolean; message: string }>;
 	sessionFile?(): string | undefined;
 	transcripts?(): TranscriptStats[];
+	snapshots?(): TranscriptWorkerSnapshot | null;
+	collectionStatus?(): CollectionStatus;
 }
 
 export interface ServerHandle {
@@ -97,26 +104,7 @@ function subAgents(): LiveAgent[] {
 
 function processTotals(adapter: DashboardAdapter): LiveSessionTotals[] {
 	const transcripts = adapter.transcripts?.();
-	if (transcripts && transcripts.length) {
-		return transcripts.map(transcript => ({
-			file: transcript.file,
-			title: transcript.title,
-			startedAt: transcript.startedAt,
-			updatedAt: transcript.updatedAt,
-			model: transcript.model,
-			usage: transcript.usage,
-			todayUsage: transcript.todayUsage,
-			requests: transcript.requests,
-			todayRequests: transcript.todayRequests,
-			toolCalls: transcript.toolCalls,
-			todayToolCalls: transcript.todayToolCalls,
-			taskCalls: transcript.taskCalls,
-			todayTaskCalls: transcript.todayTaskCalls,
-			unpriced: transcript.unpriced,
-			todayUnpriced: transcript.todayUnpriced,
-			todayEntries: transcript.todayEntries,
-		}));
-	}
+	if (transcripts?.length) return transcripts;
 	if (!hub.mainId) return [];
 	const usage = { ...hub.session.usage };
 	let requests = hub.session.requests;
@@ -149,14 +137,24 @@ function processTotals(adapter: DashboardAdapter): LiveSessionTotals[] {
 	];
 }
 
-function liveSnapshot(adapter: DashboardAdapter, paths: Paths) {
+function collected(adapter: DashboardAdapter, paths: Paths) {
+	if (adapter.snapshots) {
+		const snapshot = adapter.snapshots();
+		if (!snapshot) throw new Error("正在汇总会话");
+		return snapshot;
+	}
+	const currentFile = adapter.sessionFile?.() ?? hub.session.file;
 	const stats = statsSnapshot(paths);
+	return { stats, sessions: sessionsSnapshot(paths, currentFile, processTotals(adapter)), collectedAt: stats.at };
+}
+
+function liveSnapshot(adapter: DashboardAdapter, paths: Paths, snapshot = collected(adapter, paths)) {
+	const { stats, sessions, collectedAt } = snapshot;
 	const settings = settingsSnapshot(paths);
 	const usage = hub.session.usage;
 	const currentModel = adapter.currentModel() ?? hub.session.model ?? null;
 	const context = adapter.contextUsage();
 	const currentFile = adapter.sessionFile?.() ?? hub.session.file;
-	const sessions = sessionsSnapshot(paths, currentFile, processTotals(adapter));
 	return {
 		now: Date.now(),
 		pid: process.pid,
@@ -187,6 +185,7 @@ function liveSnapshot(adapter: DashboardAdapter, paths: Paths) {
 		})),
 		activity: hub.activity.slice(0, 24),
 		today: sessions.today,
+		byModel: sessions.byModel,
 		series: stats.series,
 		statsSync: statsSyncSnapshot(),
 		recentAgents: stats.recentAgents,
@@ -216,7 +215,8 @@ function liveSnapshot(adapter: DashboardAdapter, paths: Paths) {
 				modelRoles: settings.values.modelRoles,
 			},
 		},
-		aggregateAt: stats.at,
+		aggregateAt: collectedAt,
+		aggregateError: adapter.collectionStatus?.().error || sessions.error || stats.error,
 	};
 }
 
@@ -271,14 +271,13 @@ function buildFull(adapter: DashboardAdapter, paths: Paths) {
 	const unique = new Map<string, ModelLite>();
 	for (const model of models) unique.set(`${model.provider}/${model.id}`, model);
 	const providers = providerRows(paths);
-	const stats = statsSnapshot(paths);
-	const currentFile = adapter.sessionFile?.() ?? hub.session.file;
-	const sessions = sessionsSnapshot(paths, currentFile, processTotals(adapter));
+	const snapshot = collected(adapter, paths);
+	const { sessions } = snapshot;
 	return {
-		live: liveSnapshot(adapter, paths),
+		live: liveSnapshot(adapter, paths, snapshot),
 		controls: Boolean(hub.mainId),
 		sessions,
-		byModel: stats.byModel,
+		byModel: sessions.byModel,
 		models: {
 			current: adapter.currentModel(),
 			roles: settings.values.modelRoles ?? {},
@@ -292,7 +291,7 @@ function buildFull(adapter: DashboardAdapter, paths: Paths) {
 			error: settings.error,
 			values: settings.values,
 		},
-		agentDefs: agentsSnapshot(paths, adapter.cwd, settings),
+		agentDefs: agentsSnapshot(paths, agentScope(adapter, sessions.rows), settings),
 		catalog: {
 			at: catalog.at,
 			source: catalog.source,
@@ -309,6 +308,20 @@ function buildFull(adapter: DashboardAdapter, paths: Paths) {
 			statsDb: paths.statsDb,
 		},
 	};
+}
+
+function agentScope(adapter: DashboardAdapter, rows: Array<{ file: string; cwd?: string }>, file?: string): string | undefined {
+	const attached = adapter.mode !== "standalone";
+	const currentFile = adapter.sessionFile?.() ?? hub.session.file;
+	const selectedFile = file ?? currentFile;
+	const key = selectedFile ? sessionKey(selectedFile) : undefined;
+	const cwd = key && rows.find(row => sessionKey(row.file) === key)?.cwd;
+	if (cwd && path.isAbsolute(cwd)) return cwd;
+	if (attached && (file === undefined || file === currentFile || file === "live")) {
+		const liveCwd = adapter.cwd || hub.session.cwd;
+		if (liveCwd && path.isAbsolute(liveCwd)) return liveCwd;
+	}
+	return undefined;
 }
 
 function configView(settings: SettingsSnapshot) {
@@ -358,13 +371,13 @@ export function attachAdapter(adapter: DashboardAdapter): void {
 export async function startServer(
 	adapter: DashboardAdapter,
 	preferredPort?: number,
-	options: { strictPort?: boolean } = {},
+	options: { strictPort?: boolean; paths?: Paths } = {},
 ): Promise<ServerHandle> {
 	if (active) {
 		active.adapter = adapter;
 		return active.handle;
 	}
-	const paths = resolvePaths();
+	const paths = options.paths ?? resolvePaths();
 	const clients = new Set<ReadableStreamDefaultController<Uint8Array>>();
 	const refreshBroker = new SessionRefreshBroker(path.resolve(paths.modelsFile));
 	let refreshing: Promise<{ ok: boolean; message: string; extra?: unknown }> | null = null;
@@ -383,10 +396,8 @@ export async function startServer(
 	const refreshModels = () => {
 		if (refreshing) return refreshing;
 		refreshing = (async () => {
-			const result = await refreshModelCatalog();
+			const result = await refreshModelCatalog(paths);
 			if (!result.ok) return result;
-			await refreshCatalog(paths);
-			send({ type: "invalidate" });
 			const results = await refreshBroker.refresh();
 			const failures = results.filter(item => !item.ok);
 			const extra = { total: results.length, succeeded: results.length - failures.length, failed: failures.length, results };
@@ -431,19 +442,42 @@ export async function startServer(
 							return json({ ok: accepted }, accepted ? 200 : 409);
 						}
 						if (url.pathname === "/api/health") {
-							return json({ ok: true, pid: process.pid, port: portNow, mode: (active?.adapter ?? adapter).mode });
+							const current = active?.adapter ?? adapter;
+							const snapshot = current.snapshots?.();
+							const collection = current.collectionStatus?.();
+							const ageMs = snapshot ? Date.now() - snapshot.collectedAt : null;
+							const ready = !current.snapshots || (ageMs !== null && ageMs <= 15_000 && !collection?.recovering);
+							return json({ ok: true, service: "omp-dashboard", pid: process.pid, port: portNow, mode: current.mode,
+								ready, collection: { ...collection, ageMs } });
 						}
-						if (url.pathname === "/api/state") return json(buildFull(active?.adapter ?? adapter, paths));
-						if (url.pathname === "/api/live") return json(liveSnapshot(active?.adapter ?? adapter, paths));
+						const current = active?.adapter ?? adapter;
+						if ((url.pathname === "/api/state" || url.pathname === "/api/live") && current.snapshots && !current.snapshots()) {
+							const collection = current.collectionStatus?.();
+							return json({ ok: false, message: collection?.error ? "用量采集失败，正在恢复" : "正在汇总会话", collection }, 503);
+						}
+						if (url.pathname === "/api/state") return json(buildFull(current, paths));
+						if (url.pathname === "/api/live") return json(liveSnapshot(current, paths));
 						if (url.pathname === "/api/open-sessions" && req.method === "GET") return json(await openSessionsSummary(paths));
 						if (url.pathname === "/api/session-tasks" && req.method === "GET") {
 							const file = url.searchParams.get("file");
 							if (!file) return json({ file: null, tasks: null, source: null, reason: "请先选择会话。", updatedAt: null }, 400);
-							const currentAdapter = active?.adapter ?? adapter;
-							const rows = sessionsSnapshot(paths, currentAdapter.sessionFile?.() ?? hub.session.file, processTotals(currentAdapter)).rows;
-							const selected = rows.find(row => row.file === file);
+							if (current.snapshots && !current.snapshots()) return json({ file, tasks: null, source: null, reason: "正在汇总会话", updatedAt: null }, 503);
+							const key = sessionKey(file);
+							const rows = collected(current, paths).sessions.rows;
+							const selected = rows.find(row => sessionKey(row.file) === key);
 							if (!selected || selected.file === "live") return json({ file, tasks: null, source: null, reason: "所选会话不可用。", updatedAt: null }, 404);
 							return json(await sessionTasks(selected.file));
+						}
+						if (url.pathname === "/api/agent-defs" && req.method === "GET") {
+							const file = url.searchParams.get("file") ?? undefined;
+							if (file && current.snapshots && !current.snapshots()) return json({ ok: false, message: "正在汇总会话" }, 503);
+							const rows = file === undefined && current.mode === "standalone" ? [] : collected(current, paths).sessions.rows;
+							const key = file === undefined ? undefined : sessionKey(file);
+							if (key !== undefined && !rows.some(row => sessionKey(row.file) === key)) {
+								return json({ ok: false, message: "Selected session is unavailable" }, 404);
+							}
+							const cwd = agentScope(current, rows, file);
+							return json({ file: file ?? null, cwd: cwd ?? null, agentDefs: agentsSnapshot(paths, cwd, settingsSnapshot(paths)) });
 						}
 						if (url.pathname === "/api/config") return json(configView(settingsSnapshot(paths)));
 						if (url.pathname === "/api/events") {
@@ -453,11 +487,13 @@ export async function startServer(
 									controller = c;
 									clients.add(c);
 									c.enqueue(encoder.encode("retry: 2000\n\n"));
-									c.enqueue(
-										encoder.encode(
-											`data: ${JSON.stringify({ type: "live", data: liveSnapshot(active?.adapter ?? adapter, paths) })}\n\n`,
-										),
-									);
+									if (!current.snapshots || current.snapshots()) {
+										try {
+											c.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "live", data: liveSnapshot(current, paths) })}\n\n`));
+										} catch (error) {
+											c.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "error", message: String(error) })}\n\n`));
+										}
+									}
 								},
 								cancel() {
 									if (controller) clients.delete(controller);
@@ -524,8 +560,14 @@ export async function startServer(
 	void settingsSnapshot(paths);
 	const ticker = setInterval(() => {
 		if (clients.size === 0) return;
+		const currentAdapter = active?.adapter ?? adapter;
+		if (currentAdapter.snapshots && !currentAdapter.snapshots()) {
+			const collection = currentAdapter.collectionStatus?.();
+			if (collection?.error) send({ type: "collection-pending", failed: true });
+			return;
+		}
 		try {
-			send({ type: "live", data: liveSnapshot(active?.adapter ?? adapter, paths) });
+			send({ type: "live", data: liveSnapshot(currentAdapter, paths) });
 		} catch (error) {
 			for (const client of clients) {
 				try {
@@ -576,7 +618,8 @@ async function handleAction(
 ): Promise<Response> {
 	const body = await readBody(req);
 	const adapter = active?.adapter;
-	let result: { ok: boolean; message: string; extra?: unknown };
+	let result: { ok: boolean; message: string; extra?: unknown; changed?: boolean };
+	let reloadCatalog = false;
 	switch (pathname) {
 		case "/api/model": {
 			if (!adapter) return json({ ok: false, message: "no live omp session attached" }, 409);
@@ -589,27 +632,51 @@ async function handleAction(
 			const key = typeof body.key === "string" ? body.key : "";
 			if (!key) return json({ ok: false, message: "key is required" }, 400);
 			if (!("value" in body)) return json({ ok: false, message: "value is required" }, 400);
-			result = await applySetting(key, body.value);
+			result = await applySetting(key, body.value, paths);
+			break;
+		}
+		case "/api/settings": {
+			const values = asRecord(body.values);
+			if (!values) return json({ ok: false, message: "values must be an object" }, 400);
+			result = await applyTaskSettings(values, paths);
 			break;
 		}
 		case "/api/role": {
 			const role = typeof body.role === "string" ? body.role.trim() : "";
 			if (!role) return json({ ok: false, message: "role is required" }, 400);
-			const selector = body.selector === null ? null : typeof body.selector === "string" ? body.selector : null;
-			result = await applyRole(role, selector);
+			if (body.selector !== null && typeof body.selector !== "string") {
+				return json({ ok: false, message: "selector must be a string or null" }, 400);
+			}
+			result = await applyRole(role, body.selector, paths);
 			break;
 		}
 		case "/api/agent-model": {
 			const agent = typeof body.agent === "string" ? body.agent.trim() : "";
 			if (!agent) return json({ ok: false, message: "agent is required" }, 400);
-			const selector = body.selector === null ? null : typeof body.selector === "string" ? body.selector : null;
-			result = await applyAgentModel(agent, selector);
+			if (body.selector !== null && typeof body.selector !== "string") {
+				return json({ ok: false, message: "selector must be a string or null" }, 400);
+			}
+			result = await applyAgentModel(agent, body.selector, paths);
 			break;
 		}
 		case "/api/agent-disabled": {
 			const agent = typeof body.agent === "string" ? body.agent.trim() : "";
 			if (!agent) return json({ ok: false, message: "agent is required" }, 400);
-			result = await applyAgentDisabled(agent, body.disabled === true);
+			if (typeof body.disabled !== "boolean") return json({ ok: false, message: "disabled must be a boolean" }, 400);
+			result = await applyAgentDisabled(agent, body.disabled, paths);
+			break;
+		}
+		case "/api/agent-settings": {
+			const agent = typeof body.agent === "string" ? body.agent.trim() : "";
+			if (!agent) return json({ ok: false, message: "agent is required" }, 400);
+			const { selector, disabled } = body;
+			if (selector !== undefined && selector !== null && typeof selector !== "string") {
+				return json({ ok: false, message: "selector must be a string or null" }, 400);
+			}
+			if (disabled !== undefined && typeof disabled !== "boolean") {
+				return json({ ok: false, message: "disabled must be a boolean" }, 400);
+			}
+			result = await applyAgentSettings(agent, { selector, disabled }, paths);
 			break;
 		}
 		case "/api/refresh-models": {
@@ -621,17 +688,19 @@ async function handleAction(
 			const id = typeof body.id === "string" ? body.id : "";
 			if (!provider || !id) return json({ ok: false, message: "provider and id are required" }, 400);
 			const rawPatch = asRecord(body.patch);
-			const patch: ModelOverridePatch = {
-				name: typeof rawPatch?.name === "string" ? rawPatch.name : undefined,
-				contextWindow: typeof rawPatch?.contextWindow === "number" ? rawPatch.contextWindow : undefined,
-				maxTokens: typeof rawPatch?.maxTokens === "number" ? rawPatch.maxTokens : undefined,
-				maxContextWindow:
-					typeof rawPatch?.maxContextWindow === "number" ? rawPatch.maxContextWindow : undefined,
-				reasoning: typeof rawPatch?.reasoning === "boolean" ? rawPatch.reasoning : undefined,
-				api: typeof rawPatch?.api === "string" ? rawPatch.api : undefined,
-			};
-			result = await upsertModelOverride(provider, id, patch);
-			if (result.ok) await refreshCatalog(paths);
+			if (!rawPatch) return json({ ok: false, message: "patch must be an object" }, 400);
+			const { name, contextWindow, maxTokens, maxContextWindow, reasoning, api } = rawPatch;
+			if (
+				(name != null && typeof name !== "string") ||
+				(api != null && typeof api !== "string") ||
+				(contextWindow != null && typeof contextWindow !== "number") ||
+				(maxTokens != null && typeof maxTokens !== "number") ||
+				(maxContextWindow != null && typeof maxContextWindow !== "number") ||
+				(reasoning != null && typeof reasoning !== "boolean")
+			) return json({ ok: false, message: "Invalid model override field" }, 400);
+			const patch: ModelOverridePatch = { name, contextWindow, maxTokens, maxContextWindow, reasoning, api };
+			result = await upsertModelOverride(provider, id, patch, paths);
+			reloadCatalog = true;
 			break;
 		}
 		case "/api/models/add": {
@@ -640,6 +709,7 @@ async function handleAction(
 			if (!provider || !raw) return json({ ok: false, message: "provider and model are required" }, 400);
 			const id = typeof raw.id === "string" ? raw.id : "";
 			if (!id) return json({ ok: false, message: "model.id is required" }, 400);
+			if (raw.api !== undefined && typeof raw.api !== "string") return json({ ok: false, message: "model.api must be a string" }, 400);
 			const model: NewModelInput = {
 				id,
 				name: typeof raw.name === "string" ? raw.name : undefined,
@@ -648,14 +718,17 @@ async function handleAction(
 				maxTokens: typeof raw.maxTokens === "number" ? raw.maxTokens : undefined,
 				reasoning: typeof raw.reasoning === "boolean" ? raw.reasoning : undefined,
 			};
-			result = await addProviderModel(provider, model);
-			if (result.ok) await refreshCatalog(paths);
+			result = await addProviderModel(provider, model, paths);
+			reloadCatalog = true;
 			break;
 		}
 		case "/api/providers/upsert": {
 			const raw = asRecord(body.provider);
 			const id = typeof raw?.id === "string" ? raw.id : "";
 			if (!raw || !id) return json({ ok: false, message: "provider.id is required" }, 400);
+			if ([raw.api, raw.auth, raw.discovery].some(value => value !== undefined && typeof value !== "string")) {
+				return json({ ok: false, message: "provider.api, auth and discovery must be strings" }, 400);
+			}
 			const input: ProviderInput = {
 				id,
 				baseUrl: typeof raw.baseUrl === "string" ? raw.baseUrl : undefined,
@@ -664,14 +737,19 @@ async function handleAction(
 				auth: typeof raw.auth === "string" ? raw.auth : undefined,
 				discovery: typeof raw.discovery === "string" ? raw.discovery : undefined,
 			};
-			result = await upsertProvider(input);
-			if (result.ok) await refreshCatalog(paths);
+			result = await upsertProvider(input, paths);
+			reloadCatalog = true;
 			break;
 		}
 		default:
 			return json({ ok: false, message: `unknown action: ${pathname}` }, 404);
 	}
-	if (result.ok) send({ type: "invalidate" });
-	return json(result);
+	let warning: string | undefined;
+	if (reloadCatalog && result.ok && result.changed !== false) {
+		const refreshed = await refreshCatalog(paths);
+		warning = refreshed.error ? `配置已保存，模型目录重新加载失败：${refreshed.error}` : undefined;
+	}
+	if (result.ok && result.changed !== false) send({ type: "invalidate" });
+	return json(warning ? { ...result, warning } : result);
 }
 

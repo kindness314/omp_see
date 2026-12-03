@@ -1,7 +1,6 @@
 /** Spawns the frameless transparent Electron HUD that talks to the local server. */
 
-import { existsSync, readFileSync, rmSync } from "node:fs";
-import os from "node:os";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { spawnDetached } from "./proc";
 
@@ -18,42 +17,6 @@ function electronBinary(): string | null {
 	return null;
 }
 
-function hudPidFile(port: string): string {
-	if (process.platform === "win32") {
-		return path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "omp-hud", port, "hud.pid");
-	}
-	if (process.platform === "darwin") {
-		return path.join(os.homedir(), "Library", "Application Support", "omp-hud", port, "hud.pid");
-	}
-	return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "omp-hud", port, "hud.pid");
-}
-
-function processAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
-	}
-}
-
-function hudAlreadyRunning(port: string): boolean {
-	const file = hudPidFile(port);
-	if (!existsSync(file)) return false;
-	try {
-		const pid = Number(readFileSync(file, "utf8").trim());
-		if (Number.isInteger(pid) && pid > 0 && processAlive(pid)) return true;
-	} catch {
-		/* stale or unreadable pid file */
-	}
-	try {
-		rmSync(file, { force: true });
-	} catch {
-		/* ignore */
-	}
-	return false;
-}
-
 export interface HudLaunch {
 	ok: boolean;
 	message: string;
@@ -68,14 +31,8 @@ export function launchHud(baseUrl: string): HudLaunch {
 		};
 	}
 	const main = path.join(ROOT, "desktop", "main.cjs");
-	let port = "7317";
 	try {
-		port = new URL(baseUrl).port || port;
-	} catch {
-		/* keep default */
-	}
-	if (hudAlreadyRunning(port)) return { ok: true, message: "HUD already running" };
-	try {
+		// Electron's per-port singleton lock forwards repeat launches to the existing HUD.
 		spawnDetached([binary, main], {
 			cwd: ROOT,
 			env: {

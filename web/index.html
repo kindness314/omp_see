@@ -220,8 +220,8 @@
 							<label class="check"><input type="checkbox" id="ov-reasoning" /> reasoning</label>
 						</div>
 						<div class="toolbar" style="margin-top: 12px">
-							<button class="btn primary" id="ov-save">保存覆盖</button>
-							<button class="btn danger" id="ov-delete">删除覆盖</button>
+							<button class="btn primary" id="ov-save" disabled>保存覆盖</button>
+							<button class="btn danger" id="ov-delete" disabled>删除覆盖</button>
 						</div>
 					</div>
 					<div class="card">
@@ -259,7 +259,7 @@
 							<label class="check"><input type="checkbox" id="add-reasoning" /> reasoning</label>
 						</div>
 						<div class="toolbar" style="margin-top: 12px">
-							<button class="btn primary" id="add-model-btn">写入 models.yml</button>
+							<button class="btn primary" id="add-model-btn" disabled>写入 models.yml</button>
 						</div>
 					</div>
 					<div class="card">
@@ -322,7 +322,7 @@
 						<div id="task-cfg-notice"></div>
 						<div class="form-grid">
 							<label class="field">maxConcurrency<input class="input mono" id="cfg-concurrency" type="number" min="1" /></label>
-							<label class="field">workerThreads<input class="input mono" id="cfg-workers" type="number" min="1" /></label>
+							<label class="field">workerThreads<input class="input mono" id="cfg-workers" type="number" min="0" /></label>
 							<label class="field">maxRecursionDepth<input class="input mono" id="cfg-depth" type="number" min="-1" /></label>
 							<label class="field">softRequestBudget<input class="input mono" id="cfg-budget" type="number" min="0" /></label>
 							<label class="field">maxRuntimeMs<input class="input mono" id="cfg-runtime" type="number" min="0" /></label>
@@ -341,7 +341,6 @@
 									<option value="medium">medium</option>
 									<option value="low">low</option>
 									<option value="minimal">minimal</option>
-									<option value="inherit">inherit</option>
 								</select>
 							</label>
 						</div>
@@ -360,7 +359,7 @@
 
 				<div class="section-title">
 					<h2>Agent 定义</h2>
-					<span class="hint">user: ~/.omp/agent/agents · project: .omp/agents · bundled 内置</span>
+					<label>项目会话 <select class="input" id="agent-scope"></select></label>
 				</div>
 				<div class="card plain">
 					<div style="max-height: 520px; overflow: auto">

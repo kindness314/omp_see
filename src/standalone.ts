@@ -8,12 +8,14 @@
 import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { activeTranscriptStats, latestTranscriptStats, resolvePaths, settingsSnapshot } from "./collector";
+import { resolvePaths, settingsSnapshot } from "./collector";
 import { type ModelLite } from "./hub";
 import { startServer, type DashboardAdapter } from "./server";
 import { startStatsSync } from "./stats-sync";
+import { superviseTranscript } from "./transcript-supervisor";
 
 const paths = resolvePaths();
+let collection: ReturnType<typeof superviseTranscript> | undefined;
 const portArg = process.argv.indexOf("--port");
 const preferredPort =
 	portArg >= 0 && Number(process.argv[portArg + 1]) > 0 ? Number(process.argv[portArg + 1]) : undefined;
@@ -32,9 +34,10 @@ function defaultModel(): ModelLite | null {
 const adapter: DashboardAdapter = {
 	mode: "standalone",
 	cwd: process.cwd(),
-	transcripts: () => activeTranscriptStats(paths),
-	sessionFile: () => latestTranscriptStats(paths)?.file,
-	currentModel: () => latestTranscriptStats(paths)?.model ?? defaultModel(),
+	snapshots: () => collection?.snapshot() ?? null,
+	collectionStatus: () => collection?.status() ?? { lastSuccess: null, error: null, recovering: false },
+	sessionFile: () => collection?.snapshot()?.latest?.file,
+	currentModel: () => collection?.snapshot()?.latest?.model ?? defaultModel(),
 	availableModels: () => [],
 	contextUsage: () => null,
 	async setModel() {
@@ -44,6 +47,7 @@ const adapter: DashboardAdapter = {
 
 const strictPort = process.argv.includes("--strict-port");
 const server = await startServer(adapter, preferredPort, { strictPort });
+collection = superviseTranscript(paths);
 startStatsSync();
 const pidFile = path.join(os.tmpdir(), `omp-dashboard-${server.port}.pid`);
 writeFileSync(pidFile, String(process.pid));
@@ -62,11 +66,13 @@ console.log(`  models.yml: ${paths.modelsFile}`);
 
 process.on("SIGINT", () => {
 	server.stop();
+	collection?.stop();
 	removePidFile();
 	process.exit(0);
 });
 process.on("SIGTERM", () => {
 	server.stop();
+	collection?.stop();
 	removePidFile();
 	process.exit(0);
 });

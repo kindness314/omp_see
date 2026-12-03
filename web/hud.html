@@ -16,6 +16,7 @@
 					<div class="brand-text">
 						<div class="brand-line">
 							<span class="brand-title">omp</span>
+							<span class="open-total" title="已写入会话文件且仍由 omp 持有的会话"><b id="simple-open">—</b> 个打开的会话</span>
 							<span class="conn-pill" id="hud-conn"><i></i><span id="conn-label">连接中</span></span>
 						</div>
 						<div class="brand-sub" id="hud-session">等待 omp 会话</div>
@@ -35,14 +36,13 @@
 			<div class="hud-body">
 				<section id="simple-view" class="simple-view" aria-label="会话状态">
 					<div class="simple-stats">
-						<div title="已写入会话文件且仍被 omp 持有的会话；尚未写入文件的新会话无法识别"><span>打开</span><b id="simple-open">—</b></div>
-						<div><span>已完成</span><b id="simple-completed">—</b></div>
-						<div><span>待处理</span><b id="simple-pending">—</b></div>
+						<button type="button" id="filter-problem" title="查看异常会话" disabled><span>异常</span><b id="simple-problem">—</b></button>
+						<button type="button" id="filter-pending" title="查看待处理会话" disabled><span>待处理</span><b id="simple-pending">—</b></button>
 						<div title="最近记录显示工具调用尚未进入下一轮回答，实际状态可能有延迟"><span>进行中</span><b id="simple-running">—</b></div>
-						<div><span>有问题</span><b id="simple-problem">—</b></div>
+						<div><span>本轮完成</span><b id="simple-completed">—</b></div>
 					</div>
-					<div class="simple-token" title="包含输入、输出、缓存读取与写入"><span>今日 tokens（含缓存）</span><b id="simple-total">—</b></div>
-					<div class="simple-note" id="simple-note"></div>
+					<div class="simple-token" title="所有会话今日的输入、输出、缓存读取与写入 token 总数"><span>全部会话今日用量</span><b id="simple-total">—</b></div>
+					<div class="simple-note" id="simple-note" role="status"></div>
 				</section>
 				<section class="hero">
 					<div class="hero-main">
@@ -130,7 +130,7 @@
 						<label>model id<input id="hud-ov-id" placeholder="model-id" /></label>
 						<label>context<input type="number" min="1" id="hud-ov-context" placeholder="留空不改" /></label>
 						<label>max out<input type="number" min="1" id="hud-ov-max" placeholder="留空不改" /></label>
-						<button class="hud-btn" id="hud-ov-save">写入覆盖</button>
+						<button class="hud-btn" id="hud-ov-save" disabled>写入覆盖</button>
 					</div>
 					<p class="hud-hint">刷新目录会同步至已连接的会话，不会切换当前模型。</p>
 					<button class="hud-btn plain" id="hud-refresh2">刷新模型目录</button>

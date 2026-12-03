@@ -10,7 +10,7 @@ if (canvas && bridge?.glassSource) {
 	}).catch(error => console.error("Desktop glass:", error));
 }
 
-async function startGlass() {
+function startGlass() {
 	const gl = canvas.getContext("webgl", { alpha: true, premultipliedAlpha: false });
 	if (!gl) throw new Error("WebGL unavailable");
 	const shader = (type, source) => {
@@ -49,8 +49,8 @@ async function startGlass() {
 			vec2 fringe = normal * bevel * 0.001;
 			color.r = mix(color.r, texture2D(desktop,tex-fringe).r, bevel * 0.4);
 			color.b = mix(color.b, texture2D(desktop,tex+fringe).b, bevel * 0.4);
-			color = mix(color, vec3(0.94,0.98,0.97), 0.78);
-			color += bevel * 0.055;
+			color = mix(color, vec3(0.97,0.99,0.98), 0.64);
+			color += bevel * 0.035;
 			gl_FragColor = vec4(color, 1.0-smoothstep(-0.8,0.8,distance));
 		}`));
 	gl.linkProgram(program);
@@ -73,44 +73,76 @@ async function startGlass() {
 	const video = document.createElement("video");
 	video.muted = true;
 	video.playsInline = true;
-	let sourceId = null;
 	let stream = null;
 	let geometry = null;
 	let busy = false;
 	let hasFrame = false;
 	let lastFrameTime = -1;
+	let active = false;
+	let generation = 0;
+	let refreshSource = false;
+	let sourceTimer;
+	let frame;
+	const requestFrame = video.requestVideoFrameCallback
+		? callback => video.requestVideoFrameCallback(callback)
+		: requestAnimationFrame;
+	const cancelFrame = video.cancelVideoFrameCallback
+		? id => video.cancelVideoFrameCallback(id)
+		: cancelAnimationFrame;
+	const stopStream = value => value?.getTracks().forEach(track => track.stop());
 	async function updateSource() {
-		if (busy) return;
+		if (!active || busy) return;
+		const requestGeneration = generation;
 		busy = true;
+		let acquiring = false;
 		try {
-			const current = await bridge.glassSource();
-			if (!current) throw new Error("No matching display capture source");
-			geometry = current;
-			render();
-			if (sourceId !== current.id) {
+			const current = await bridge.glassSource(refreshSource || (stream !== null && !stream.active));
+			if (requestGeneration !== generation) return;
+			refreshSource = false;
+			if (!current) {
+				releaseCapture();
+				return;
+			}
+			if (!stream?.active || geometry?.id !== current.id || geometry.displayId !== current.displayId || geometry.version !== current.version) {
+				releaseCapture();
+				acquiring = true;
 				const next = await navigator.mediaDevices.getUserMedia({ audio: false, video: { mandatory: { chromeMediaSource: "desktop", chromeMediaSourceId: current.id, maxFrameRate: 20 } } });
-				const old = stream;
+				if (requestGeneration !== generation) {
+					stopStream(next);
+					return;
+				}
 				stream = next;
 				video.srcObject = next;
 				await video.play();
-				sourceId = current.id;
-				old?.getTracks().forEach(track => track.stop());
 			}
+			if (requestGeneration !== generation) return;
+			geometry = current;
+			render();
 		} catch (error) {
-			console.error("Desktop glass capture:", error);
-		} finally { busy = false; }
+			if (requestGeneration === generation) {
+				refreshSource = acquiring;
+				console.error("Desktop glass capture:", error);
+				releaseCapture();
+			}
+		} finally {
+			busy = false;
+			if (requestGeneration !== generation) void updateSource();
+		}
 	}
-	await updateSource();
-	setInterval(updateSource, 500);
 	function render() {
-		if (!geometry || !hasFrame) return;
-		const { bounds, display } = geometry;
+		if (!active || !geometry || !hasFrame) return;
+		const { bounds, display, scale } = geometry;
+		const rect = canvas.getBoundingClientRect();
 		const ratio = window.devicePixelRatio || 1;
-		const width = Math.round(hud.clientWidth * ratio), height = Math.round(hud.clientHeight * ratio);
+		const width = Math.round(rect.width * ratio), height = Math.round(rect.height * ratio);
+		if (!width || !height) return;
 		if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
 		gl.viewport(0, 0, width, height);
-		gl.uniform2f(sizeUniform, hud.clientWidth, hud.clientHeight);
-		gl.uniform4f(areaUniform, (bounds.x-display.x)/display.width, (bounds.y-display.y)/display.height, hud.clientWidth/display.width, hud.clientHeight/display.height);
+		gl.uniform2f(sizeUniform, rect.width, rect.height);
+		gl.uniform4f(areaUniform,
+			(bounds.x + rect.x * scale - display.x) / display.width,
+			(bounds.y + rect.y * scale - display.y) / display.height,
+			rect.width * scale / display.width, rect.height * scale / display.height);
 		gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 		canvas.classList.add("ready");
 	}
@@ -120,16 +152,51 @@ async function startGlass() {
 		hasFrame = true;
 		render();
 	}
-	if (video.requestVideoFrameCallback) {
-		const onFrame = () => { uploadFrame(); video.requestVideoFrameCallback(onFrame); };
-		video.requestVideoFrameCallback(onFrame);
-	} else {
-		const onFrame = () => {
-			if (video.currentTime !== lastFrameTime) { lastFrameTime = video.currentTime; uploadFrame(); }
-			requestAnimationFrame(onFrame);
-		};
-		requestAnimationFrame(onFrame);
+	function onFrame() {
+		if (!active) return;
+		if (video.currentTime !== lastFrameTime) {
+			lastFrameTime = video.currentTime;
+			uploadFrame();
+		}
+		frame = requestFrame(onFrame);
 	}
-	new ResizeObserver(render).observe(hud);
-	window.addEventListener("unload", () => stream?.getTracks().forEach(track => track.stop()), { once: true });
+	function releaseCapture() {
+		stopStream(stream);
+		stream = null;
+		video.srcObject = null;
+		geometry = null;
+		hasFrame = false;
+		lastFrameTime = -1;
+		canvas.classList.remove("ready");
+	}
+	function setVisible(visible) {
+		if (active === visible) return;
+		active = visible;
+		generation++;
+		if (active) {
+			void updateSource();
+			sourceTimer = setInterval(updateSource, 500);
+			frame = requestFrame(onFrame);
+		} else {
+			clearInterval(sourceTimer);
+			cancelFrame(frame);
+			releaseCapture();
+		}
+	}
+	const observer = new ResizeObserver(render);
+	observer.observe(hud);
+	let receivedVisibility = false;
+	const unsubscribe = bridge.onVisibility(visible => {
+		receivedVisibility = true;
+		setVisible(visible);
+	});
+	window.addEventListener("unload", () => {
+		receivedVisibility = true;
+		unsubscribe();
+		setVisible(false);
+		observer.disconnect();
+	}, { once: true });
+	return bridge.state().then(state => {
+		if (!receivedVisibility) setVisible(state.visible);
+	});
 }

@@ -1,6 +1,6 @@
 import { open, readdir, stat } from "node:fs/promises";
 import path from "node:path";
-import type { Paths } from "./collector";
+import { sessionKey, type Paths } from "./collector";
 import { runOmp } from "./proc";
 
 type TurnStatus = "completed" | "pending" | "running" | "problem" | "unknown";
@@ -11,6 +11,11 @@ export interface OpenSessionsSummary {
   running: number | null;
   problem: number | null;
   unknown: number | null;
+  leaseUnknown?: number;
+  pendingFiles: string[];
+  problemFiles: string[];
+  pendingKeys?: string[];
+  problemKeys?: string[];
   reason?: string;
 }
 
@@ -19,15 +24,25 @@ export async function sessionTurnStatus(file: string): Promise<TurnStatus> {
   try {
     const handle = await open(file, "r");
     try {
-      const { size } = await handle.stat();
-      const length = Math.min(size, 2 * 1024 * 1024);
-      const buffer = Buffer.alloc(length);
-      const { bytesRead } = await handle.read(buffer, 0, length, size - length);
-      const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
-      for (let index = lines.length - 1; index >= 0; index--) {
-        try {
-          const entry = JSON.parse(lines[index]);
-          if (entry.type !== "message") continue;
+      let { size } = await handle.stat();
+      const suffix: Buffer[] = [];
+      while (size > 0) {
+        const offset = Math.max(0, size - 64 * 1024);
+        const buffer = Buffer.allocUnsafe(size - offset);
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+        let end = bytesRead;
+        for (let index = end - 1; index >= 0; index--) {
+          if (buffer[index] !== 10 && (index !== 0 || offset !== 0)) continue;
+          const start = buffer[index] === 10 ? index + 1 : index;
+          suffix.push(buffer.subarray(start, end));
+          const line = suffix.length === 1 ? suffix[0] : Buffer.concat(suffix.reverse());
+          suffix.length = 0;
+          end = index;
+          if (!line.length) continue;
+          let entry;
+          try { entry = JSON.parse(line.toString("utf8")); }
+          catch { continue; }
+          if (entry?.type !== "message") continue;
           const message = entry.message;
           if (message?.role === "user") return "pending";
           if (message?.role !== "assistant") continue;
@@ -35,26 +50,40 @@ export async function sessionTurnStatus(file: string): Promise<TurnStatus> {
           if (message.stopReason === "toolUse") return "running";
           if (["error", "aborted", "length"].includes(message.stopReason) || message.errorMessage) return "problem";
           return "unknown";
-        } catch { /* incomplete or truncated record */ }
+        }
+        if (offset && end) suffix.push(buffer.subarray(0, end));
+        size = offset;
       }
     } finally { await handle.close(); }
   } catch { /* unreadable session */ }
   return "unknown";
 }
 
-let cached: { at: number; value: OpenSessionsSummary } | null = null;
-let inflight: Promise<OpenSessionsSummary> | null = null;
+let cached: { key: string; at: number; value: OpenSessionsSummary } | null = null;
+const inflight = new Map<string, Promise<OpenSessionsSummary>>();
 const statuses = new Map<string, { size: number; mtimeMs: number; value: TurnStatus }>();
 
+async function parallelFor(count: number, concurrency: number, action: (index: number) => Promise<void>): Promise<void> {
+  let next = 0;
+  const workers = await Promise.allSettled(Array.from({ length: Math.min(count, concurrency) }, async () => {
+    while (next < count) await action(next++);
+  }));
+  const failure = workers.find(result => result.status === "rejected");
+  if (failure?.status === "rejected") throw failure.reason;
+}
+
 export async function openSessionsSummary(paths: Paths): Promise<OpenSessionsSummary> {
-  if (cached && Date.now() - cached.at < 5000) return cached.value;
-  if (inflight) return inflight;
-  inflight = collect(paths).then(value => { cached = { at: Date.now(), value }; return value; }).finally(() => { inflight = null; });
-  return inflight;
+  const key = paths.agentDir;
+  if (cached?.key === key && Date.now() - cached.at < 1500) return cached.value;
+  const pending = inflight.get(key);
+  if (pending) return pending;
+  const result = collect(paths).then(value => { cached = { key, at: Date.now(), value }; return value; }).finally(() => { inflight.delete(key); });
+  inflight.set(key, result);
+  return result;
 }
 
 async function collect(paths: Paths): Promise<OpenSessionsSummary> {
-  const unavailable: OpenSessionsSummary = { open: null, completed: null, pending: null, running: null, problem: null, unknown: null, reason: "无法确认打开的会话" };
+  const unavailable: OpenSessionsSummary = { open: null, completed: null, pending: null, running: null, problem: null, unknown: null, pendingFiles: [], problemFiles: [], reason: "无法确认打开的会话" };
   try {
     const root = path.join(paths.agentDir, "sessions");
     const files = new Map<string, string>();
@@ -72,29 +101,38 @@ async function collect(paths: Paths): Promise<OpenSessionsSummary> {
     const ids = [...files.keys()];
     const held: string[] = [];
     let uncertain = 0;
-    for (let i = 0; i < ids.length; i += 200) {
-      const result = await runOmp(["session", "lease", "--json", "--", ...ids.slice(i, i + 200)], 10_000);
-      if (result.code !== 0) return unavailable;
+    await parallelFor(Math.ceil(ids.length / 200), 4, async batch => {
+      const result = await runOmp(["session", "lease", "--json", "--", ...ids.slice(batch * 200, (batch + 1) * 200)], 10_000);
+      if (result.code !== 0) throw new Error("lease query failed");
       const data = JSON.parse(result.stdout);
-      if (!Array.isArray(data.held) || !Array.isArray(data.unknown)) return unavailable;
+      if (!Array.isArray(data.held) || !Array.isArray(data.unknown)) throw new Error("invalid lease response");
       held.push(...data.held);
       uncertain += data.unknown.length;
-    }
-    const counts: OpenSessionsSummary = { open: held.length, completed: 0, pending: 0, running: 0, problem: 0, unknown: uncertain };
-    for (const id of held) {
-      const file = files.get(id);
-      if (!file) { counts.unknown!++; continue; }
+    });
+    const counts: OpenSessionsSummary = { open: held.length, completed: 0, pending: 0, running: 0, problem: 0, unknown: 0, pendingFiles: [], problemFiles: [] };
+    await parallelFor(held.length, 16, async index => {
+      const file = files.get(held[index]);
+      if (!file) { counts.unknown!++; return; }
       let fileStat;
       try { fileStat = await stat(file); }
-      catch { counts.unknown!++; continue; }
+      catch { counts.unknown!++; return; }
       let entry = statuses.get(file);
       if (!entry || entry.size !== fileStat.size || entry.mtimeMs !== fileStat.mtimeMs) {
         entry = { size: fileStat.size, mtimeMs: fileStat.mtimeMs, value: await sessionTurnStatus(file) };
         statuses.set(file, entry);
       }
       counts[entry.value]!++;
+      if (entry.value === "pending") counts.pendingFiles.push(file);
+      if (entry.value === "problem") counts.problemFiles.push(file);
+    });
+    counts.pendingFiles.sort();
+    counts.problemFiles.sort();
+    if (counts.pendingFiles.length) counts.pendingKeys = counts.pendingFiles.map(sessionKey);
+    if (counts.problemFiles.length) counts.problemKeys = counts.problemFiles.map(sessionKey);
+    if (uncertain) {
+      counts.leaseUnknown = uncertain;
+      counts.reason = `${uncertain} 个会话的占用状态无法确认`;
     }
-    if (uncertain) counts.reason = `${uncertain} 个会话的占用状态无法确认`;
     return counts;
   } catch { return unavailable; }
 }

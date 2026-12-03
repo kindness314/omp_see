@@ -24,7 +24,7 @@ async function openDashboard(ctx: AnyContext): Promise<void> {
 		const wantHud = process.env.OMP_HUD !== "0";
 		const hud = wantHud ? launchHud(central.url) : { ok: true, message: "HUD disabled" };
 		if (!hud.ok) ctx.ui.notify(`omp HUD: ${hud.message}`, "warning");
-		ctx.ui.notify(`omp dashboard · ${central.url}`, "info");
+		ctx.ui.notify(`omp dashboard · ${central.url}${central.warning ? ` · ${central.warning}` : ""}`, central.warning ? "warning" : "info");
 	} catch (error) {
 		ctx.ui.notify(`omp dashboard failed: ${error instanceof Error ? error.message : String(error)}`, "error");
 	}

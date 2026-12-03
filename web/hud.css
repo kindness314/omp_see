@@ -1558,7 +1558,7 @@ input:focus {
 .hud > :not(.glass-desktop) { position: relative; }
 
 .native-glass .hud {
-	background: linear-gradient(145deg, rgba(255, 255, 255, 0.58), rgba(235, 246, 242, 0.48));
+	background: rgba(247, 252, 249, 0.57);
 	backdrop-filter: none;
 }
 
@@ -1570,16 +1570,24 @@ body.simple .hud-head { height: 38px; padding: 0 10px 0 14px; }
 body.simple .brand-sub, body.simple #hud-full, body.simple #hud-pin, body.simple #hud-expand { display: none; }
 body.simple .hud-body { padding: 3px 14px 11px; }
 body.simple .hud-icon { width: 26px; height: 26px; }
+body.simple .brand-title { display: none; }
+.open-total { font-size: 12px; white-space: nowrap; }
+.open-total b { font-variant-numeric: tabular-nums; }
 .simple-view[hidden] { display: none; }
 .simple-view { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 body:not(.simple) .simple-token { display: none; }
 body:not(.simple) .simple-view { margin-bottom: 12px; }
 body:not(.simple) .simple-stats b { font-size: 17px; }
-.simple-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; }
-.simple-stats > div { min-width: 0; }
+.simple-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
+.simple-stats > * { min-width: 0; }
+.simple-stats button { text-align: left; border: 0; background: transparent; padding: 0; font: inherit; }
+.simple-stats button:disabled { opacity: 1; cursor: default; }
+.simple-stats button:enabled { cursor: pointer; }
+.simple-stats button:enabled span { text-decoration: underline; text-underline-offset: 2px; }
+#filter-problem:enabled :is(span, b) { color: #a32c27; }
 .simple-stats span { display: block; color: var(--muted); font-size: 11px; white-space: nowrap; }
 .simple-stats b { display: block; color: var(--fg); font-size: 20px; line-height: 1.2; font-variant-numeric: tabular-nums; }
 .simple-token { display: flex; justify-content: space-between; align-items: baseline; color: var(--muted); font-size: 11px; }
 .simple-token b { color: var(--fg); font-size: 14px; font-variant-numeric: tabular-nums; }
-.simple-note { color: var(--muted); font-size: 10px; }
+.simple-note { color: var(--muted); font-size: 11px; }
 .simple-note:empty { display: none; }
